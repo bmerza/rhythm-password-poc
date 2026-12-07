@@ -1,0 +1,70 @@
+# enroll.pseudocode
+# Enrollment flow: capture a password + rhythm and store a verifier.
+
+IMPORT timing_password.*
+
+FUNCTION enroll_user(user_id: string, base_password: string, capture_events: FUNCTION) -> EnrollmentRecord:
+    # capture_events() is provided by the UI/input layer and returns key events.
+    cfg = TimingConfig(
+        fast_max_ms = 120,
+        medium_max_ms = 240,
+        slow_max_ms = 400,
+        include_dwell = FALSE
+    )
+
+    PRINT "Type the password with your chosen NORMAL rhythm."
+    normal_events = capture_events(expected_password = base_password)
+
+    ASSERT LENGTH(normal_events) == LENGTH(base_password)
+    ASSERT EXTRACT_TEXT(normal_events) == base_password
+
+    normal_sig = build_rhythm_signature(normal_events, cfg)
+    salt = RANDOM_BYTES(16)
+
+    kdf_name = "argon2id"
+    kdf_params = {
+        memory_cost: 65536,
+        time_cost: 3,
+        parallelism: 1,
+        output_len: 32
+    }
+
+    normal_payload = build_payload(base_password, normal_sig)
+    normal_verifier = derive_verifier(normal_payload, salt, kdf_name, kdf_params)
+
+    # Optional: enroll a duress rhythm for the same base password.
+    PRINT "Optional: type the same password with a DURESS rhythm (or skip)."
+    duress_events = capture_events_optional(expected_password = base_password)
+
+    duress_verifier = NULL
+    IF duress_events IS NOT NULL:
+        ASSERT EXTRACT_TEXT(duress_events) == base_password
+        duress_sig = build_rhythm_signature(duress_events, cfg)
+
+        # Avoid accidental collision between normal and duress signatures.
+        IF duress_sig == normal_sig:
+            RAISE "Duress rhythm is too similar to normal rhythm; choose a distinct pattern."
+
+        duress_payload = build_payload(base_password, duress_sig)
+        duress_verifier = derive_verifier(duress_payload, salt, kdf_name, kdf_params)
+
+    record = EnrollmentRecord(
+        user_id = user_id,
+        salt = salt,
+        kdf_name = kdf_name,
+        kdf_params = kdf_params,
+        timing_config = cfg,
+        normal_verifier = normal_verifier,
+        duress_verifier = duress_verifier,
+        created_at = NOW()
+    )
+
+    # Store only the record (verifiers + config). Never store raw password.
+    SAVE_ENROLLMENT_RECORD(record)
+    RETURN record
+
+
+# Notes:
+# - In a real system, collect multiple samples during enrollment and verify consistency.
+# - Consider storing a tolerance policy or fuzzy profile instead of a single strict verifier.
+# - Provide a recovery method (backup code/MFA/admin recovery) to prevent lockout.

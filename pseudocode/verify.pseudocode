@@ -1,0 +1,65 @@
+# verify.pseudocode
+# Verification flow: check an attempt against normal and optional duress rhythms.
+
+IMPORT timing_password.*
+
+ENUM VerifyResult:
+    DENY
+    ALLOW_NORMAL
+    ALLOW_DURESS
+
+FUNCTION verify_login(user_id: string, base_password: string, capture_events: FUNCTION) -> VerifyResult:
+    record = LOAD_ENROLLMENT_RECORD(user_id)
+    IF record IS NULL:
+        # Avoid leaking whether the user exists.
+        SLEEP_RANDOM_SMALL_DELAY()
+        RETURN DENY
+
+    PRINT "Type password."
+    events = capture_events(expected_password_length = LENGTH(base_password))
+
+    # Basic input check. In a real system, handle mismatch without detailed leakage.
+    IF LENGTH(events) != LENGTH(base_password):
+        AUDIT_LOG(user_id, "verify_failed_length_mismatch")
+        RETURN DENY
+    IF EXTRACT_TEXT(events) != base_password:
+        AUDIT_LOG(user_id, "verify_failed_password_mismatch")
+        RETURN DENY
+
+    sig = build_rhythm_signature(events, record.timing_config)
+    payload = build_payload(base_password, sig)
+    attempt_verifier = derive_verifier(payload, record.salt, record.kdf_name, record.kdf_params)
+
+    # Check normal verifier first (or use a policy-defined order).
+    IF constant_time_equal(attempt_verifier, record.normal_verifier):
+        AUDIT_LOG(user_id, "verify_success_normal")
+        RETURN ALLOW_NORMAL
+
+    # Optional duress path: same base password, different rhythm.
+    IF record.duress_verifier IS NOT NULL:
+        IF constant_time_equal(attempt_verifier, record.duress_verifier):
+            # IMPORTANT: handle carefully. In a real product this may trigger
+            # a silent safety workflow, but it can also be dangerous if misfired.
+            AUDIT_LOG(user_id, "verify_success_duress")
+            RETURN ALLOW_DURESS
+
+    AUDIT_LOG(user_id, "verify_failed_rhythm_mismatch")
+    RETURN DENY
+
+
+FUNCTION handle_verify_result(result: VerifyResult):
+    SWITCH result:
+        CASE ALLOW_NORMAL:
+            UNLOCK_REAL_SESSION()
+        CASE ALLOW_DURESS:
+            # PoC behavior: route to a decoy/safe profile.
+            # Real-world use requires legal/ethical/safety review.
+            UNLOCK_DECOY_SESSION()
+        CASE DENY:
+            SHOW_GENERIC_ERROR("Invalid credentials.")
+
+
+# Notes:
+# - Generic errors reduce oracle/leakage.
+# - Rate limit attempts to reduce brute-force and rhythm probing.
+# - For fuzzy matching, replace exact verifier equality with a distance threshold check.
